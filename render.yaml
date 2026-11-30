@@ -29,7 +29,7 @@ services:
       - key: AUTO_ASSIGN
         value: "true"
       - key: AUTO_SEND_AI_REPLY
-        value: "true"
+        value: "false"
 
   # ---------- Frontend (Streamlit) ----------
   - type: web

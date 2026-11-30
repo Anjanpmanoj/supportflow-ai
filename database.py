@@ -6,9 +6,13 @@ DATABASE_NAME = os.getenv("DATABASE_PATH", "supportflow.db")
 
 
 def get_connection():
-    connection = sqlite3.connect(DATABASE_NAME)
+    # Wait up to 10 s for a lock instead of failing with "database is locked"
+    # when two requests write at the same moment.
+    connection = sqlite3.connect(DATABASE_NAME, timeout=10)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
+    # WAL lets readers continue while one request is writing.
+    connection.execute("PRAGMA journal_mode = WAL")
     return connection
 
 

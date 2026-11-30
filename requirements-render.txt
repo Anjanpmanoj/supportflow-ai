@@ -1,0 +1,3 @@
+# One-service deployment (API + UI in a single process group): see run_all.py
+-r requirements-backend.txt
+-r requirements-frontend.txt

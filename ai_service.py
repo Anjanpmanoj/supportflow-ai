@@ -10,6 +10,7 @@ from langgraph.graph import END, START, StateGraph
 
 from customer_tools import NO_HISTORY, format_customer_context, get_customer_context
 from knowledge_base import search_policies
+from llm_guard import BlockedByGuard, QuotaGuard, call_with_retries
 
 load_dotenv()
 
@@ -32,11 +33,18 @@ class DraftGeneration:
 
 
 api_key = os.getenv("GEMINI_API_KEY")
+# Model IDs on the free tier change over time. Override with GEMINI_MODEL
+# in the environment instead of editing code.
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+
+# Shared by every request in this process: cooldown after a 429 and a
+# per-minute cap, so the free quota is not burned on calls that will fail.
+quota_guard = QuotaGuard()
 
 try:
     llm = (
         ChatGoogleGenerativeAI(
-            model="gemini-3.8-flash",
+            model=GEMINI_MODEL,
             google_api_key=api_key,
             temperature=0.3,
             timeout=20,
@@ -279,19 +287,43 @@ def draft_reply(state: SupportState) -> dict:
             + "\nWrite a corrected reply."
         )
 
+    prompt_inputs = {
+        "customer_name": state["customer_name"],
+        "message": state["message"],
+        "category": state["category"],
+        "policy_title": state["policy_title"],
+        "policy": state["policy"],
+        "policy_context": state.get("policy_context", ""),
+        "customer_context": state.get("customer_context", NO_HISTORY),
+        "revision_notes": revision_notes,
+    }
+
     try:
-        result = support_chain.invoke({
-            "customer_name": state["customer_name"],
-            "message": state["message"],
-            "category": state["category"],
-            "policy_title": state["policy_title"],
-            "policy": state["policy"],
-            "policy_context": state.get("policy_context", ""),
-            "customer_context": state.get("customer_context", NO_HISTORY),
-            "revision_notes": revision_notes,
-        })
+        # Temporary failures (timeout, 5xx) get one retry with a short
+        # pause. A quota error is never retried, and the guard refuses the
+        # call outright while we are cooling down after one.
+        result = call_with_retries(
+            lambda: support_chain.invoke(prompt_inputs),
+            classify_generation_error,
+            on_attempt=quota_guard.acquire,
+        )
+    except BlockedByGuard as blocked:
+        print(f"AI call skipped: {blocked.reason}")
+        wait = quota_guard.seconds_until_ready()
+        return {
+            "attempts": attempts,
+            "draft": None,
+            "status": "quota_exceeded",
+            "error_message": (
+                "AI paused to protect the free quota"
+                + (f" (ready in about {wait}s)." if wait else ".")
+            ),
+        }
     except Exception as error:
         status = classify_generation_error(error)
+        if status == "quota_exceeded":
+            pause = quota_guard.record_quota_error()
+            print(f"Gemini quota hit; pausing AI calls for {pause}s")
         # Keep the detailed exception out of customer-facing responses.
         print(f"AI generation failed: {status} ({type(error).__name__})")
         return {
@@ -300,6 +332,8 @@ def draft_reply(state: SupportState) -> dict:
             "status": status,
             "error_message": f"AI generation unavailable: {status}.",
         }
+
+    quota_guard.record_success()
 
     text = _message_text(result.content)
     if not text:
