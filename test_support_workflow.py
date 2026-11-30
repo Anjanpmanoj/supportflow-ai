@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 
 import ai_service
 from ai_service import check_reply, generate_support_response
+from llm_guard import QuotaGuard
 from customer_tools import format_customer_context, get_customer_context
 from database import get_connection, initialize_database
 from knowledge_base import search_policies
@@ -42,6 +43,18 @@ class FakeChain:
         if isinstance(reply, Exception):
             raise reply
         return SimpleNamespace(content=reply)
+
+
+@pytest.fixture(autouse=True)
+def fresh_quota_guard(monkeypatch):
+    """Every test starts with no cooldown, no per-minute cap and no retries,
+    so one test's simulated 429 cannot leak into the next."""
+    monkeypatch.setattr(
+        ai_service, "quota_guard",
+        QuotaGuard(max_calls_per_minute=0, base_cooldown=60),
+    )
+    monkeypatch.setenv("GEMINI_RETRIES", "0")
+    monkeypatch.setenv("GEMINI_RETRY_BACKOFF_SECONDS", "0")
 
 
 def run(chain, monkeypatch, **overrides):
@@ -114,6 +127,44 @@ def test_gives_up_after_repeated_validation_failures(monkeypatch):
 def test_provider_errors_are_classified(monkeypatch, error, expected):
     result = run(FakeChain(error), monkeypatch)
     assert result.status == expected and result.response is None
+
+
+# ---------- quota protection ----------
+
+def test_quota_error_pauses_later_calls(monkeypatch):
+    first = run(FakeChain(Exception("429 RESOURCE_EXHAUSTED")), monkeypatch)
+    assert first.status == "quota_exceeded"
+
+    chain = FakeChain(GOOD)
+    second = run(chain, monkeypatch)
+    assert second.status == "quota_exceeded" and second.source == "template"
+    assert chain.calls == []          # Gemini was not called at all
+    assert "paused" in second.error_message
+
+
+def test_local_per_minute_cap_skips_the_call(monkeypatch):
+    monkeypatch.setattr(
+        ai_service, "quota_guard", QuotaGuard(max_calls_per_minute=1)
+    )
+    assert run(FakeChain(GOOD), monkeypatch).status == "success"
+
+    chain = FakeChain(GOOD)
+    blocked = run(chain, monkeypatch)
+    assert blocked.status == "quota_exceeded" and chain.calls == []
+
+
+def test_temporary_error_is_retried_once(monkeypatch):
+    monkeypatch.setenv("GEMINI_RETRIES", "1")
+    chain = FakeChain(Exception("503 Service Unavailable"), GOOD)
+    result = run(chain, monkeypatch)
+    assert result.status == "success" and len(chain.calls) == 2
+
+
+def test_quota_error_is_not_retried(monkeypatch):
+    monkeypatch.setenv("GEMINI_RETRIES", "3")
+    chain = FakeChain(Exception("429 quota exceeded"))
+    run(chain, monkeypatch)
+    assert len(chain.calls) == 1
 
 
 def test_empty_response(monkeypatch):

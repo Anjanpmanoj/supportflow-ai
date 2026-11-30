@@ -322,12 +322,38 @@ def get_tickets():
     return get_list("/tickets", "tickets")
 
 
-def backend_online():
+def backend_online(timeout=3):
     try:
-        requests.get(f"{API_URL}/health", timeout=3).raise_for_status()
+        requests.get(f"{API_URL}/health", timeout=timeout).raise_for_status()
         return True
     except requests.RequestException:
         return False
+
+
+def wait_for_backend(max_wait=75):
+    """Give a sleeping free-tier backend time to wake up.
+
+    Free hosting spins idle services down, and the first request can take
+    up to a minute. Instead of showing an error, wait with a clear message.
+    Only done once per browser session.
+    """
+    if st.session_state.get("backend_ready") or backend_online():
+        st.session_state["backend_ready"] = True
+        return True
+
+    import time
+
+    with st.spinner(
+        "Waking up the server. Free hosting sleeps when idle, so the first "
+        "visit can take up to a minute..."
+    ):
+        deadline = time.time() + max_wait
+        while time.time() < deadline:
+            if backend_online(timeout=5):
+                st.session_state["backend_ready"] = True
+                return True
+            time.sleep(3)
+    return False
 
 
 # --------------------------------------------------
@@ -364,10 +390,11 @@ def auth_screen():
 
     show_flash()
 
-    if not backend_online():
+    if not wait_for_backend():
         st.error(
-            "Backend is not connected. Start it in another terminal with: "
-            "python -m uvicorn main:app --reload"
+            "The server is not responding yet. Please refresh in a minute. "
+            "(Running locally? Start the backend with: "
+            "python -m uvicorn main:app --reload)"
         )
 
     _, centre, _ = st.columns([1, 1.5, 1])

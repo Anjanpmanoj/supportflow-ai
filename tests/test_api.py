@@ -752,3 +752,68 @@ def test_admin_can_change_roles_but_not_their_own(client):
     assert client.patch(
         "/admin/users/99999/role", json={"role": "agent"}, headers=admin
     ).status_code == 404
+
+
+# --------------------------------------------------
+# Human approval vs. AI auto-reply
+# --------------------------------------------------
+
+CALM_MESSAGE = "Hello, could you tell me about your opening hours?"
+
+
+def test_no_ai_reply_reaches_the_customer_when_auto_send_is_off(client, monkeypatch):
+    monkeypatch.setattr("main.AUTO_SEND_AI_REPLY", False)
+    customer, _ = make_account(client, "customer")
+
+    tid = make_ticket(client, customer, message=CALM_MESSAGE)["id"]
+
+    assert status_of(client, customer, tid) == "received"
+    assert client.get(f"/tickets/{tid}/comments", headers=customer).json() == []
+
+
+def test_auto_send_replies_only_to_calm_tickets(client, monkeypatch):
+    monkeypatch.setattr("main.AUTO_SEND_AI_REPLY", True)
+    customer, _ = make_account(client, "customer")
+
+    calm = make_ticket(client, customer, message=CALM_MESSAGE)["id"]
+    risky = make_ticket(client, customer, message=BILLING_MESSAGE)["id"]  # escalated
+
+    assert status_of(client, customer, calm) == "ai_replied"
+    assert len(client.get(f"/tickets/{calm}/comments", headers=customer).json()) == 1
+    assert status_of(client, customer, risky) == "received"
+    assert client.get(f"/tickets/{risky}/comments", headers=customer).json() == []
+
+
+def test_auto_send_never_sends_a_failed_or_template_draft(client, monkeypatch):
+    from ai_service import DraftGeneration
+
+    monkeypatch.setattr("main.AUTO_SEND_AI_REPLY", True)
+    monkeypatch.setattr(
+        "main.generate_support_response",
+        lambda **kwargs: DraftGeneration(
+            response=None, source="template", status="quota_exceeded",
+            error_message="AI paused to protect the free quota.",
+        ),
+    )
+    customer, _ = make_account(client, "customer")
+    staff, _ = make_account(client, "agent")
+
+    tid = make_ticket(client, customer, message=CALM_MESSAGE)["id"]
+
+    assert status_of(client, customer, tid) == "received"
+    assert client.get(f"/tickets/{tid}/comments", headers=customer).json() == []
+    # Staff still see why the AI draft is missing.
+    detail = client.get(f"/tickets/{tid}", headers=staff).json()
+    assert detail["generation_status"] == "quota_exceeded"
+    assert detail["generation_source"] == "fallback"
+
+
+def test_a_reply_cannot_be_approved_twice(client):
+    customer, _ = make_account(client, "customer")
+    staff, _ = make_account(client, "agent")
+    tid = make_ticket(client, customer)["id"]
+
+    assert client.post(f"/tickets/{tid}/approve", headers=staff).status_code == 200
+    assert client.post(f"/tickets/{tid}/approve", headers=staff).status_code == 409
+    thread = client.get(f"/tickets/{tid}/comments", headers=customer).json()
+    assert len(thread) == 1

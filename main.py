@@ -61,10 +61,12 @@ STAFF_ROLES = {"agent", "admin"}
 # --- Automation switches (override in .env with true / false) ---------
 # Every new ticket is assigned to a human agent (admins can change it).
 AUTO_ASSIGN = os.getenv("AUTO_ASSIGN", "true").lower() == "true"
-# The AI assistant replies to the customer straight away, BUT only when it
-# is safe: the AI really produced the answer and the ticket is not
-# escalated (billing disputes, possible hacks, outages stay with a human).
-AUTO_SEND_AI_REPLY = os.getenv("AUTO_SEND_AI_REPLY", "true").lower() == "true"
+# OFF by default: every AI draft is held for a human to review and approve
+# before the customer sees it. Set AUTO_SEND_AI_REPLY=true to let the AI
+# answer straight away, and even then only when the AI really wrote the
+# reply, it passed validation, and the ticket is not escalated (billing
+# disputes, possible hacks and outages always stay with a human).
+AUTO_SEND_AI_REPLY = os.getenv("AUTO_SEND_AI_REPLY", "false").lower() == "true"
 AI_AUTHOR_NAME = "AI Assistant"
 
 # Ticket statuses:
@@ -700,7 +702,11 @@ def create_ticket(
     if not draft or not draft.strip():
         draft = create_draft(customer_name, category)
         generation_source = "fallback"
-        generation_status = "fallback"
+        # Keep a specific reason (quota_exceeded, timeout, validation_failed...)
+        # when we have one; "fallback" only if the AI claimed success but
+        # returned nothing usable.
+        if generation_status == "success":
+            generation_status = "fallback"
 
         if not generation_error:
             generation_error = "No usable AI response was returned."
@@ -884,17 +890,24 @@ def approve_ticket(
                 detail="There is no draft response to approve.",
             )
 
-        connection.execute(
+        # The status is checked again inside the UPDATE, so two agents
+        # clicking Approve at the same moment cannot both send a reply.
+        updated = connection.execute(
             """
             UPDATE tickets
             SET status = 'approved',
                 approved_response = draft_response,
                 assigned_to = COALESCE(assigned_to, ?),
                 updated_at = datetime('now')
-            WHERE id = ?
+            WHERE id = ? AND status IN ('received', 'in_progress')
             """,
             (current_user["id"], ticket_id),
         )
+        if updated.rowcount != 1:
+            raise HTTPException(
+                status_code=409,
+                detail="Only tickets awaiting review can be approved.",
+            )
 
         # The approved reply becomes a message in the ticket thread,
         # which is how the customer receives it.
@@ -986,16 +999,21 @@ def reject_ticket(
                 detail="Only tickets awaiting review can be rejected.",
             )
 
-        connection.execute(
+        updated = connection.execute(
             """
             UPDATE tickets
             SET status = 'rejected',
                 assigned_to = COALESCE(assigned_to, ?),
                 updated_at = datetime('now')
-            WHERE id = ?
+            WHERE id = ? AND status IN ('received', 'in_progress')
             """,
             (current_user["id"], ticket_id),
         )
+        if updated.rowcount != 1:
+            raise HTTPException(
+                status_code=409,
+                detail="Only tickets awaiting review can be rejected.",
+            )
         record_audit_event(
             connection,
             ticket_id,
